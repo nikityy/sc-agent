@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import Security
@@ -56,6 +57,11 @@ public struct TokenKey {
     public let label: String
     public let tokenID: String
 
+    /// OpenSSH-style fingerprint, e.g. `SHA256:...`.
+    public var fingerprint: String {
+        "SHA256:" + Data(SHA256.hash(data: blob)).base64EncodedString().replacingOccurrences(of: "=", with: "")
+    }
+
     public var authorizedKeysLine: String {
         "\(curve.keyType) \(blob.base64EncodedString()) \(label)"
     }
@@ -90,11 +96,16 @@ public struct TokenKey {
 }
 
 public enum KeyStore {
+    /// At most this many keys are served; more would only make ssh try them all.
+    static let maxKeys = 64
+
     /// Lists EC private keys exposed by CryptoTokenKit tokens.
     /// - Parameter tokenPrefix: if set, only tokens whose ID starts with it (e.g. `com.apple.ctkcard`).
     /// - Parameter authContext: authentication context the returned keys are bound to. Pass a fresh
     ///   one per signature so CryptoTokenKit cannot reuse an earlier Touch ID approval.
-    public static func load(tokenPrefix: String? = nil, authContext: LAContext? = nil) throws -> [TokenKey] {
+    /// - Parameter warn: told about keys that are skipped for safety.
+    public static func load(tokenPrefix: String? = nil, authContext: LAContext? = nil,
+                            warn: (String) -> Void = { _ in }) throws -> [TokenKey] {
         var query: [CFString: Any] = [
             kSecClass: kSecClassKey,
             kSecAttrKeyClass: kSecAttrKeyClassPrivate,
@@ -113,22 +124,43 @@ public enum KeyStore {
             throw KeyError("keychain query failed: \(msg)")
         }
 
-        var keys: [TokenKey] = []
-        var seen = Set<Data>()
+        var candidates: [TokenKey] = []
         for item in items {
-            guard let ref = item[kSecValueRef] else { continue }
+            guard let ref = item[kSecValueRef], CFGetTypeID(ref as CFTypeRef) == SecKeyGetTypeID() else { continue }
             let priv = ref as! SecKey
             let tokenID = item[kSecAttrTokenID] as? String ?? ""
             if let prefix = tokenPrefix, !tokenID.hasPrefix(prefix) { continue }
             guard let pub = SecKeyCopyPublicKey(priv),
                   let point = SecKeyCopyExternalRepresentation(pub, nil) as Data?,
                   let curve = Curve(pointLength: point.count) else { continue }
-            let blob = TokenKey.publicBlob(curve: curve, point: point)
-            guard seen.insert(blob).inserted else { continue }
             let label = (item[kSecAttrLabel] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tokenID
-            keys.append(TokenKey(privateKey: priv, curve: curve, blob: blob,
-                                 label: label.replacingOccurrences(of: " ", with: "_"),
-                                 tokenID: tokenID))
+            candidates.append(TokenKey(privateKey: priv, curve: curve,
+                                       blob: TokenKey.publicBlob(curve: curve, point: point),
+                                       label: label, tokenID: tokenID))
+        }
+        return select(candidates, warn: warn)
+    }
+
+    /// Cleans labels, drops repeats of a key within one token, and refuses keys that appear in more
+    /// than one token: an inserted card can claim anyone's public key, and requests for that key
+    /// would then go to whichever token happened to be listed first.
+    static func select(_ candidates: [TokenKey], warn: (String) -> Void) -> [TokenKey] {
+        var tokens: [Data: Set<String>] = [:]
+        for k in candidates { tokens[k.blob, default: []].insert(k.tokenID) }
+
+        var keys: [TokenKey] = []
+        var seen = Set<Data>()
+        for k in candidates where seen.insert(k.blob).inserted {
+            if let ids = tokens[k.blob], ids.count > 1 {
+                warn("ignoring key \(k.fingerprint): offered by several tokens (\(ids.sorted().joined(separator: ", ")))")
+                continue
+            }
+            guard keys.count < maxKeys else {
+                warn("more than \(maxKeys) keys; ignoring the rest")
+                break
+            }
+            keys.append(TokenKey(privateKey: k.privateKey, curve: k.curve, blob: k.blob,
+                                 label: displaySafe(k.label, space: "_"), tokenID: k.tokenID))
         }
         return keys
     }

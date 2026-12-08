@@ -15,7 +15,7 @@ Supported: ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521.
 
   -a PATH   socket path (default: ~/.sc-agent/agent.sock)
   -t PREFIX only use tokens whose ID starts with PREFIX (e.g. com.apple.ctkcard)
-  -v        log requests to stderr
+  -v        also log routine requests (signatures and refusals are always logged)
 """
 
 func fail(_ msg: String) -> Never {
@@ -53,11 +53,12 @@ while !args.isEmpty {
     }
 }
 
+let stamp = ISO8601DateFormatter()
 let log: (String) -> Void = { msg in
-    guard verbose else { return }
-    FileHandle.standardError.write(Data("sc-agent: \(msg)\n".utf8))
+    FileHandle.standardError.write(Data("\(stamp.string(from: Date())) sc-agent: \(msg)\n".utf8))
 }
-let loader: Agent.KeyLoader = { try KeyStore.load(tokenPrefix: tokenPrefix, authContext: $0) }
+let debug: (String) -> Void = { msg in if verbose { log(msg) } }
+let loader: Agent.KeyLoader = { try KeyStore.load(tokenPrefix: tokenPrefix, authContext: $0, warn: log) }
 
 switch command {
 case "list":
@@ -70,7 +71,7 @@ case "list":
     }
 
 case "run":
-    let server = Server(path: socketPath, agent: Agent(loadKeys: loader, log: log), log: log)
+    let server = Server(path: socketPath, agent: Agent(loadKeys: loader, log: log, debug: debug), log: log)
     do { try server.listen() } catch { fail("\(error)") }
 
     var sources: [DispatchSourceSignal] = []
@@ -86,8 +87,8 @@ case "run":
     }
     signal(SIGPIPE, SIG_IGN)
 
-    FileHandle.standardError.write(Data("sc-agent: listening on \(socketPath)\n".utf8))
-    print("SSH_AUTH_SOCK=\(socketPath); export SSH_AUTH_SOCK;")
+    log("listening on \(socketPath)")
+    print("SSH_AUTH_SOCK=\(shellQuote(socketPath)); export SSH_AUTH_SOCK;")
     fflush(stdout)
     server.serve()
 

@@ -43,6 +43,11 @@ public struct SSHReader {
         defer { pos += n }
         return Data(bytes[pos..<pos + n])
     }
+
+    /// A string decoded as UTF-8 (invalid sequences become U+FFFD).
+    public mutating func text() throws -> String {
+        String(decoding: try string(), as: UTF8.self)
+    }
 }
 
 /// Writer for the SSH wire encoding (RFC 4251 §5).
